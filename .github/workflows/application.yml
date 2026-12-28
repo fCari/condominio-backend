@@ -1,0 +1,47 @@
+name: application
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  id-token: write
+  contents: read
+env:
+  AWS_REGION: us-east-1
+  TAG: ${{ github.sha }}
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12", cache: pip}
+      - run: pip install -r requirements-dev.txt
+      - run: python -m pytest
+      - run: docker build -t condominio-backend .
+
+  deploy:
+    needs: test
+    # Se activa solo cuando el repo tiene configuradas las variables de AWS.
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.ECS_SERVICE != ''
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t app:$TAG .
+      - name: Trivy (falla si hay CRITICAL)
+        run: docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.58.1 image --severity CRITICAL --exit-code 1 --ignore-unfixed app:$TAG
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - id: login
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Push y deploy
+        env:
+          CLUSTER: ${{ vars.ECS_CLUSTER }}
+          SERVICE: ${{ vars.ECS_SERVICE }}
+          REPO: ${{ steps.login.outputs.registry }}/${{ vars.ECR_REPOSITORY }}
+        run: |
+          docker tag app:$TAG "$REPO:$TAG"
+          docker push "$REPO:$TAG"
+          IMAGE="$REPO:$TAG" bash scripts/deploy.sh
