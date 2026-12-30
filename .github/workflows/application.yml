@@ -9,9 +9,15 @@ permissions:
 env:
   AWS_REGION: us-east-1
   TAG: ${{ github.sha }}
+
+concurrency:
+  group: application-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   test:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -25,8 +31,30 @@ jobs:
     # Se activa solo cuando el repo tiene configuradas las variables de AWS.
     if: github.ref == 'refs/heads/main' && github.event_name == 'push' && vars.ECS_SERVICE != ''
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - name: Validar configuracion AWS
+        env:
+          AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
+          ECS_SERVICE: ${{ vars.ECS_SERVICE }}
+          ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+          ECS_TASK_EXECUTION_ROLE_ARN: ${{ vars.ECS_TASK_EXECUTION_ROLE_ARN }}
+          ECS_TASK_ROLE_ARN: ${{ vars.ECS_TASK_ROLE_ARN }}
+          DOCS_BUCKET: ${{ vars.DOCS_BUCKET }}
+          BEDROCK_KB_ID: ${{ vars.BEDROCK_KB_ID }}
+          BEDROCK_DS_ID: ${{ vars.BEDROCK_DS_ID }}
+        run: |
+          test -n "$AWS_DEPLOY_ROLE_ARN" || { echo "::error::Falta la variable AWS_DEPLOY_ROLE_ARN"; exit 1; }
+          test -n "$ECS_CLUSTER" || { echo "::error::Falta la variable ECS_CLUSTER"; exit 1; }
+          test -n "$ECS_SERVICE" || { echo "::error::Falta la variable ECS_SERVICE"; exit 1; }
+          test -n "$ECR_REPOSITORY" || { echo "::error::Falta la variable ECR_REPOSITORY"; exit 1; }
+          test -n "$ECS_TASK_EXECUTION_ROLE_ARN" || { echo "::error::Falta la variable ECS_TASK_EXECUTION_ROLE_ARN"; exit 1; }
+          test -n "$ECS_TASK_ROLE_ARN" || { echo "::error::Falta la variable ECS_TASK_ROLE_ARN"; exit 1; }
+          test -n "$DOCS_BUCKET" || { echo "::error::Falta la variable DOCS_BUCKET"; exit 1; }
+          test -n "$BEDROCK_KB_ID" || { echo "::error::Falta la variable BEDROCK_KB_ID"; exit 1; }
+          test -n "$BEDROCK_DS_ID" || { echo "::error::Falta la variable BEDROCK_DS_ID"; exit 1; }
       - run: docker build -t app:$TAG .
       - name: Trivy (falla si hay CRITICAL)
         run: docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.58.1 image --severity CRITICAL --exit-code 1 --ignore-unfixed app:$TAG
@@ -36,12 +64,43 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
       - id: login
         uses: aws-actions/amazon-ecr-login@v2
-      - name: Push y deploy
+      - name: Crear repositorio ECR si no existe
         env:
-          CLUSTER: ${{ vars.ECS_CLUSTER }}
-          SERVICE: ${{ vars.ECS_SERVICE }}
+          ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+        run: |
+          aws ecr describe-repositories --repository-names "$ECR_REPOSITORY" >/dev/null 2>&1 ||
+            aws ecr create-repository --repository-name "$ECR_REPOSITORY" >/dev/null
+      - name: Push a ECR
+        env:
           REPO: ${{ steps.login.outputs.registry }}/${{ vars.ECR_REPOSITORY }}
         run: |
           docker tag app:$TAG "$REPO:$TAG"
           docker push "$REPO:$TAG"
-          IMAGE="$REPO:$TAG" bash scripts/deploy.sh
+      - name: Configurar roles ECS
+        env:
+          ECS_TASK_EXECUTION_ROLE_ARN: ${{ vars.ECS_TASK_EXECUTION_ROLE_ARN }}
+          ECS_TASK_ROLE_ARN: ${{ vars.ECS_TASK_ROLE_ARN }}
+        run: |
+          jq \
+            --arg execution_role "$ECS_TASK_EXECUTION_ROLE_ARN" \
+            --arg task_role "$ECS_TASK_ROLE_ARN" \
+            '.executionRoleArn = $execution_role | .taskRoleArn = $task_role' \
+            .aws/task-definition.json > task-definition.with-roles.json
+      - name: Renderizar imagen y configuración
+        id: task-def
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: task-definition.with-roles.json
+          container-name: condominio-backend
+          image: ${{ steps.login.outputs.registry }}/${{ vars.ECR_REPOSITORY }}:${{ env.TAG }}
+          environment-variables: |
+            DOCS_BUCKET=${{ vars.DOCS_BUCKET }}
+            BEDROCK_KB_ID=${{ vars.BEDROCK_KB_ID }}
+            BEDROCK_DS_ID=${{ vars.BEDROCK_DS_ID }}
+      - name: Desplegar en ECS
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.task-def.outputs.task-definition }}
+          service: ${{ vars.ECS_SERVICE }}
+          cluster: ${{ vars.ECS_CLUSTER }}
+          wait-for-service-stability: true

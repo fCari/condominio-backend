@@ -28,6 +28,49 @@ python -m scripts.hashpw         # hash bcrypt (lee de stdin)
 sh tests/e2e.sh                  # con la API, mock-bedrock y LocalStack levantados
 ```
 
+## CI/CD con GitHub Actions y ECS
+
+El workflow `.github/workflows/application.yml` ejecuta las pruebas y construye Docker
+en cada pull request. En un push a `main`, además analiza la imagen con Trivy, la
+publica en ECR y despliega la Task Definition versionada en `.aws/task-definition.json`
+usando las acciones oficiales de ECS.
+
+Configura estas variables de GitHub Actions en **Settings > Secrets and variables >
+Actions > Variables**:
+
+- `AWS_DEPLOY_ROLE_ARN`: ARN del rol asumido mediante OIDC.
+- `ECS_CLUSTER`: nombre o ARN del cluster ECS.
+- `ECS_SERVICE`: nombre del servicio ECS.
+- `ECR_REPOSITORY`: nombre del repositorio ECR.
+- `ECS_TASK_EXECUTION_ROLE_ARN`: rol de ejecución ECS para descargar imágenes,
+  publicar logs y leer los parámetros SSM.
+- `ECS_TASK_ROLE_ARN`: rol de la aplicación con acceso a S3 y Bedrock.
+- `DOCS_BUCKET`, `BEDROCK_KB_ID` y `BEDROCK_DS_ID`: configuración de la aplicación.
+
+Los secretos no se configuran en GitHub. Créelos como parámetros **SecureString** en
+AWS Systems Manager Parameter Store, región `us-east-1`, con estos nombres:
+
+- `/condominio/prod/JWT_SECRET`
+- `/condominio/prod/AUTH_RESIDENT_HASH`
+- `/condominio/prod/AUTH_ADMIN_HASH`
+
+La Task Definition referencia esos parámetros directamente. Guarda el secreto JWT
+real y los hashes bcrypt de residente/admin en sus respectivos parámetros. El rol de
+ejecución ECS debe poder leerlos.
+
+La Task Definition está adaptada a ECS EC2/bridge, un contenedor en el puerto 8080,
+health check de `/health` y logs en `/ecs/condominio-backend`. El grupo de CloudWatch
+debe existir previamente. El servicio y el cluster ECS también deben existir, y el
+servicio debe usar una configuración de red compatible con `bridge`.
+
+El repositorio ECR se crea automáticamente si no existe. El rol de GitHub vía OIDC
+debe permitir operaciones de ECR, registrar Task Definitions y actualizar/consultar el
+servicio ECS, además de `iam:PassRole` para ambos roles de tarea. El rol de ejecución
+necesita permisos para leer los parámetros SSM y publicar logs; el rol de la aplicación
+necesita permisos para S3 y Bedrock. Si los parámetros usan una clave KMS propia,
+concede también `kms:Decrypt` al rol de ejecución. Los parámetros deben estar en la
+misma región. Crea previamente el grupo `/ecs/condominio-backend` en CloudWatch Logs.
+
 Al iniciar localmente, carga las variables de `condominio-backend/.env`; las variables
 ya exportadas en el proceso tienen prioridad.
 
