@@ -8,7 +8,7 @@ permissions:
   contents: read
 env:
   AWS_REGION: us-east-1
-  TAG: ${{ github.sha }}
+  TAG: ${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
 
 concurrency:
   group: application-${{ github.ref }}
